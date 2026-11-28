@@ -3,12 +3,14 @@ import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { throwIfAborted } from "../audio.js";
 import { groupWordsIntoSegments, toTimeline, type TimedWord } from "../chunking.js";
-import type { AudioInput, EngineOutput } from "./common.js";
+import { speakerField, uploadProgress, type AudioInput, type EngineOutput } from "./common.js";
 import { joinUrl, ProviderError, requestJson, sleep } from "./http.js";
 
 export const REVAI_BASE_URL = "https://api.rev.ai";
 
 const REVAI_TRANSCRIPT_ACCEPT = "application/vnd.rev.transcript.v1.0+json";
+
+const SpeakerId = z.union([z.string(), z.number()]).nullish();
 
 const Job = z
   .object({
@@ -33,6 +35,7 @@ const Transcript = z
       .array(
         z
           .object({
+            speaker: SpeakerId,
             elements: z.array(TranscriptElement).optional(),
           })
           .passthrough(),
@@ -47,9 +50,10 @@ export interface RevAILimits {
   timeoutMs?: number;
 }
 
-function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): TimedWord[] {
+function extractWords(monologues: z.infer<typeof Transcript>["monologues"], diarize?: boolean): TimedWord[] {
   const words: TimedWord[] = [];
   for (const monologue of monologues ?? []) {
+    const speaker = speakerField(monologue.speaker, diarize);
     for (const el of monologue.elements ?? []) {
       if (el.type === "text") {
         if (
@@ -61,7 +65,7 @@ function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): Tim
           Number.isFinite(el.end_ts)
         ) {
           const start = Math.max(0, el.ts);
-          words.push({ start, end: Math.max(el.end_ts, start), text: el.value });
+          words.push({ start, end: Math.max(el.end_ts, start), text: el.value, ...speaker });
         }
       } else if (el.type === "punct" && typeof el.value === "string") {
         const punct = el.value.trim();
@@ -76,7 +80,7 @@ function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): Tim
 
 export async function transcribeRevAI(
   input: AudioInput,
-  config: { apiKey: string; model?: string; baseUrl?: string },
+  config: { apiKey: string; model?: string; baseUrl?: string; diarize?: boolean },
   limits: RevAILimits = {},
 ): Promise<EngineOutput> {
   const provider = "revai";
@@ -85,6 +89,13 @@ export async function transcribeRevAI(
   const auth = { Authorization: `Bearer ${config.apiKey}` };
   const pollMs = limits.pollIntervalMs ?? 3000;
   const timeoutMs = limits.timeoutMs ?? 60 * 60 * 1000;
+  let reported = 0;
+  const report = (fraction: number) => {
+    if (fraction > reported) {
+      reported = fraction;
+      input.onProgress?.(fraction);
+    }
+  };
 
   throwIfAborted(input.signal);
   const audio = await readFile(input.wavPath);
@@ -100,36 +111,32 @@ export async function transcribeRevAI(
       joinUrl(base, "speechtotext/v1/jobs"),
       { method: "POST", headers: auth, body: form },
       input.signal,
+      undefined,
+      { onUploadProgress: uploadProgress(input.onProgress ? report : undefined, 0.2) },
     ),
   );
   if (!created.success) throw new ProviderError(provider, 200, "unexpected answer shape");
-  input.onProgress?.(0.2);
+  report(0.2);
 
   const started = Date.now();
   let job = created.data;
   const jobUrl = joinUrl(base, `speechtotext/v1/jobs/${encodeURIComponent(job.id)}`);
-  const clock = new AbortController();
-  const timer = setTimeout(() => clock.abort(), timeoutMs);
-  const pollSignal = input.signal ? AbortSignal.any([input.signal, clock.signal]) : clock.signal;
+  const deadline = new AbortController();
+  const timeoutError = new ProviderError(provider, undefined, "timed out waiting for the transcript");
+  const pollSignal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
+  const timer = setTimeout(() => deadline.abort(timeoutError), timeoutMs);
   try {
     while (job.status !== "transcribed") {
       if (job.status === "failed") throw new ProviderError(provider, undefined, "the provider reported an error for this audio");
-      if (clock.signal.aborted || Date.now() - started >= timeoutMs) {
-        throw new ProviderError(provider, undefined, "timed out waiting for the transcript");
-      }
-      try {
-        await sleep(pollMs, pollSignal);
-        const next = Job.safeParse(await requestJson(provider, jobUrl, { headers: auth }, pollSignal));
-        if (!next.success) throw new ProviderError(provider, 200, "unexpected answer shape");
-        job = next.data;
-      } catch (err) {
-        if (clock.signal.aborted && !input.signal?.aborted) {
-          throw new ProviderError(provider, undefined, "timed out waiting for the transcript");
-        }
-        throw err;
-      }
-      input.onProgress?.(Math.min(0.95, 0.2 + (Date.now() - started) / Math.max(60_000, input.info.durationSec * 300)));
+      await sleep(pollMs, pollSignal);
+      const next = Job.safeParse(await requestJson(provider, jobUrl, { headers: auth }, pollSignal));
+      if (!next.success) throw new ProviderError(provider, 200, "unexpected answer shape");
+      job = next.data;
+      report(Math.min(0.95, 0.2 + (Date.now() - started) / Math.max(60_000, input.info.durationSec * 300)));
     }
+  } catch (err) {
+    if (pollSignal.reason === timeoutError) throw timeoutError;
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -144,10 +151,10 @@ export async function transcribeRevAI(
   );
   if (!transcript.success) throw new ProviderError(provider, 200, "unexpected answer shape");
 
-  const words = extractWords(transcript.data.monologues);
-  input.onProgress?.(1);
+  const words = extractWords(transcript.data.monologues, config.diarize);
+  report(1);
   return {
-    segments: toTimeline(groupWordsIntoSegments(words)),
+    segments: toTimeline(groupWordsIntoSegments(words), input.info.durationSec),
     language: job.language || undefined,
     engine: `revai${model ? `:${model}` : ""}`,
     gaps: [],
